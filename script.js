@@ -8,9 +8,12 @@ const TRACKING_VISIBILITY = "off";
 // KONFIGURATION
 // ============================================================
 const CONFIG = {
-  maxTrackingTimeMs: 7 * 60 * 1000, // Maximale Tracking-Dauer: 7 Minuten
-  mouseSampleInterval: 200,          // Sampling-Intervall für Maus & Touch (ms)
-  parentOrigin: "https://sosci.rlp.net"
+  mouseSampleInterval: 200, // Sampling-Intervall für Maus & Touch (ms)
+  parentOrigin: "https://sosci.rlp.net",
+  // Schritt 2 (SoSci): Diesen URL-Parameter pro Teilnahme setzen und
+  // beim erneuten Laden unverändert lassen. Ohne Parameter gilt die
+  // gespeicherte Reihenfolge für diese Website im selben Browser-Tab.
+  hotelOrderSessionParam: "hotelOrderSession"
 };
 
 // CSS-Selektoren aller trackbaren Seitenelemente
@@ -61,6 +64,11 @@ const REVEAL_CONFIG = {
 let pageLoadTime = null;
 let layoutState  = null;
 
+// Tatsächliche Hotelnamen in Anzeigereihenfolge, keine A-/B-/C-Codes
+let hotelOrder = [];
+let hotelOrderRestored = false;
+let hotelOrderPersisted = false;
+
 // Enthüllungsstatus je Element — aus REVEAL_CONFIG abgeleitet,
 // damit keine manuelle Synchronisation nötig ist
 const revealedElements = Object.fromEntries(Object.keys(REVEAL_CONFIG).map(k => [k, false]));
@@ -96,9 +104,9 @@ function isTrackingVisible() {
   return TRACKING_VISIBILITY === "on";
 }
 
-// Gibt true zurück, solange das Zeitlimit noch nicht erreicht ist
+// Kein Zeitlimit: Tracking endet erst mit dem Abschlussbutton.
 function isTrackingActive() {
-  return Date.now() - pageLoadTime <= CONFIG.maxTrackingTimeMs;
+  return pageLoadTime !== null && !endButtonClicked;
 }
 
 // Ermittelt das aktuelle Layout anhand der Fensterbreite
@@ -199,6 +207,18 @@ function initBlurLabels() {
 // DATENFORMATIERUNG (für SoSciSurvey-Export)
 // ============================================================
 
+// hotelOrder: { 1: "Hotel Seidel", 2: "Hotel Schmieder", ... }
+// Die Werte werden aus den tatsächlichen .card-title-Texten ausgelesen.
+// Die beiden Zusatzflags zeigen, ob die Reihenfolge aus dem Tab-Speicher
+// übernommen wurde und ob das Speichern für einen Reload funktioniert hat.
+function formatHotelOrderContext() {
+  return {
+    hotelOrder: Object.fromEntries(hotelOrder.map((name, i) => [i + 1, name])),
+    hotelOrderRestored: hotelOrderRestored ? 1 : 0,
+    hotelOrderPersisted: hotelOrderPersisted ? 1 : 0
+  };
+}
+
 // Wandelt revealTimes von ms in Sekunden relativ zu pageLoadTime um (4 Dezimalstellen)
 function formatRevealTimes() {
   const formatted = {};
@@ -280,6 +300,9 @@ function calcStudyDurationSec() {
 // Baut die vollständige finale Payload für SoSci zusammen
 function buildFinalPayload() {
   return {
+    // Zufällige Hotelreihenfolge mit Hotelnamen
+    ...formatHotelOrderContext(),
+
     // Reveal-Daten
     revealOrder:         formatRevealOrder(),
     revealTimes:         formatRevealTimes(),
@@ -329,10 +352,9 @@ function logInteraction(elementName) {
 }
 
 // Loggt die Enthüllung eines Elements inkl. Zeitabstand zur vorherigen Enthüllung;
-// gibt false zurück, wenn das Zeitlimit bereits überschritten ist
+// gibt false zurück, wenn das Tracking noch nicht initialisiert oder beendet ist.
 function logReveal(elementName) {
   if (!isTrackingActive()) {
-    console.warn(`[Tracking] Zeitlimit erreicht — "${elementName}" wird nicht geloggt`);
     return false;
   }
 
@@ -355,6 +377,7 @@ function logReveal(elementName) {
 
   // Nach jeder Enthüllung aktuellen Stand an Parent übermitteln
   postToParent("revealTracking", {
+    ...formatHotelOrderContext(),
     latest:        elementName,
     latestTimeSec: parseFloat(((now - pageLoadTime) / 1000).toFixed(4)),
     revealOrder:   formatRevealOrder(),
@@ -375,21 +398,23 @@ function logReveal(elementName) {
 
 // Enthüllt alle DOM-Elemente des gegebenen Keys:
 // Entfernt Blur-Klasse und Label, setzt revealedElements-Flag.
-// Wird nur ausgeführt, wenn logReveal erfolgreich war (Zeitlimit-Schutz).
+// Der Status wird VOR der laufenden Übertragung auf "enthüllt" gesetzt.
 function reveal(key) {
   if (!key || revealedElements[key]) return;
   const config = REVEAL_CONFIG[key];
   if (!config) return;
 
+  revealedElements[key] = true;
   const logged = logReveal(key);
-  if (!logged) return;
+  if (!logged) {
+    revealedElements[key] = false;
+    return;
+  }
 
   document.querySelectorAll(config.selector).forEach((el) => {
     el.classList.remove(config.blur);
     removeBlurLabel(el);
   });
-
-  revealedElements[key] = true;
 }
 
 // ============================================================
@@ -526,14 +551,80 @@ function shuffleArray(arr) {
   return arr;
 }
 
-// Mischt die Reihenfolge der Hotel-Karten im Grid
+// Speicher getrennt nach Website und (sobald von SoSci übergeben) Teilnahme.
+// sessionStorage erhält die Reihenfolge beim Neuladen im selben Tab.
+// Es werden ausschließlich die Hotelnamen gespeichert, keine Messdaten.
+function getHotelOrderStorageKey() {
+  const params = new URLSearchParams(window.location.search);
+  const session = params.get(CONFIG.hotelOrderSessionParam);
+  const scope = session ? `interview:${session}` : "tab";
+  return `hotelAdvisor.hotelOrder.v1:${window.location.origin}${window.location.pathname}:${scope}`;
+}
+
+// Verwendet die angezeigten Namen, unabhängig von der Position im Grid.
+function getHotelName(column) {
+  const title = column.querySelector(".card-title");
+  return (title?.innerText || title?.textContent || "").replace(/\s+/g, " ").trim();
+}
+
+// Stellt eine gespeicherte Reihenfolge wieder her oder mischt die Hotel-Karten.
+// Anschließend wird die tatsächliche Reihenfolge sofort an SoSci übermittelt.
 function shuffleHotels() {
   const container = document.querySelector(".row.g-4");
   if (!container) {
     console.warn("Container .row.g-4 nicht gefunden — Shuffle übersprungen");
     return;
   }
-  shuffleArray([...container.children]).forEach(c => container.appendChild(c));
+  const columns = [...container.children].filter(column =>
+    column.matches(".hotel-card") || column.querySelector(".hotel-card")
+  );
+  if (!columns.length) {
+    console.warn("Keine Hotel-Karten im Grid gefunden — Shuffle übersprungen");
+    return;
+  }
+
+  const names = columns.map(getHotelName);
+  const uniqueNames = names.every(Boolean) && new Set(names).size === names.length;
+  const storageKey = getHotelOrderStorageKey();
+  let savedOrder = null;
+  hotelOrderRestored = false;
+  hotelOrderPersisted = false;
+
+  if (uniqueNames) {
+    try {
+      const saved = JSON.parse(window.sessionStorage.getItem(storageKey));
+      // Alte, beschädigte oder zu anderen Hotelnamen gehörende Daten verwerfen.
+      if (Array.isArray(saved) && saved.length === names.length &&
+          new Set(saved).size === names.length && saved.every(name => names.includes(name))) {
+        savedOrder = saved;
+      }
+    } catch (error) {
+      // Auch bei blockiertem Browser-Speicher muss die Website benutzbar bleiben.
+      console.warn("Hotelreihenfolge konnte nicht aus dem Tab-Speicher gelesen werden.", error);
+    }
+  } else {
+    console.warn("Hotelnamen fehlen oder sind doppelt — Reihenfolge wird nicht gespeichert.");
+  }
+
+  const columnsByName = new Map(columns.map(column => [getHotelName(column), column]));
+  const orderedColumns = savedOrder
+    ? savedOrder.map(name => columnsByName.get(name))
+    : shuffleArray([...columns]);
+
+  orderedColumns.forEach(column => container.appendChild(column));
+  hotelOrder = orderedColumns.map(getHotelName);
+  hotelOrderRestored = savedOrder !== null;
+
+  if (uniqueNames) {
+    try {
+      window.sessionStorage.setItem(storageKey, JSON.stringify(hotelOrder));
+      hotelOrderPersisted = true;
+    } catch (error) {
+      console.warn("Hotelreihenfolge konnte nicht für einen Reload gespeichert werden.", error);
+    }
+  }
+
+  postToParent("hotelOrderTracking", formatHotelOrderContext());
 }
 
 // Mischt die Reviews innerhalb jeder Scrollbar-Sektion
@@ -557,6 +648,8 @@ function shuffleReviews() {
 // an den Parent-Frame und blendet einen weißen Abschlussscreen ein
 function endTracking() {
   if (endButtonClicked) return;
+  // Abschluss noch protokollieren, bevor isTrackingActive() auf false wechselt.
+  logInteraction("Fenster schließen");
   endButtonClicked = true;
 
   endButtonClickedAt  = Date.now();
@@ -574,8 +667,6 @@ function endTracking() {
   document.removeEventListener("mousemove",  trackMouse);
   document.removeEventListener("touchstart", trackTouch);
   document.removeEventListener("touchmove",  trackTouch);
-
-  logInteraction("Fenster schließen");
 
   // Finale Payload bauen und senden
   const finalPayload = buildFinalPayload();
